@@ -88,6 +88,13 @@ export interface StepImageRequest {
   previousText?: string;
   /** This step rewritten to stand on its own, when the model supplied one. */
   scene?: string;
+  /** The pots, pans and boards in view in this step, each with its fixed look; food only. */
+  vessels?: readonly Vessel[];
+  /**
+   * Earlier step images attached after the hero, in attachment order, each
+   * showing one of this step's vessels as it was first drawn; food only.
+   */
+  vesselReferences?: ReadonlyArray<{ vessel: Vessel; step: number }>;
 }
 
 /** One fixed description, so the cook looks the same in every frame. */
@@ -128,9 +135,12 @@ export function stepImagePrompt(
     ? `The previous step, for context only (do not depict it): ${request.previousText} `
     : '';
   const reference = hasReference
-    ? `Match the attached reference photograph exactly: the same ` +
-      `${isDrink(recipe.tags) ? 'glass shape and style, not its contents, the same garnish and bar' : 'cookware, dishes and kitchen'}, ` +
-      `the same lighting and colours. `
+    ? isDrink(recipe.tags)
+      ? `Match the attached reference photograph exactly: the same ` +
+        `glass shape and style, not its contents, the same garnish and bar, ` +
+        `the same lighting and colours. `
+      : `The first attached reference photograph is the finished dish: match its ` +
+        `serving dishes, kitchen, lighting and colours. `
     : '';
 
   if (isDrink(recipe.tags)) {
@@ -162,7 +172,7 @@ export function stepImagePrompt(
       ? `${cuisine.charAt(0).toUpperCase() + cuisine.slice(1)} cuisine. `
       : '') +
     reference +
-    `Use one pot or pan per cooking stage and keep it the same wherever it appears. ` +
+    cookwareClause(request, hasReference) +
     cookClause(index, total) +
     `A home kitchen, warm natural lighting, close-up action shot. ` +
     NO_PRINTED_TEXT +
@@ -175,13 +185,60 @@ export interface ReferenceImage {
   data: string;
 }
 
-/** Text alone, or the reference photograph followed by the text. */
+/**
+ * Text alone, or the reference photographs followed by the text.
+ *
+ * Order is meaning: the prompt calls them "the first attached", "attached image
+ * 2" and so on, so they go out exactly in the order given.
+ */
 export function geminiContents(
   prompt: string,
-  reference?: ReferenceImage,
+  references: readonly ReferenceImage[] = [],
 ): string | Array<{ inlineData: ReferenceImage } | { text: string }> {
-  if (!reference) return prompt;
-  return [{ inlineData: reference }, { text: prompt }];
+  if (references.length === 0) return prompt;
+  return [
+    ...references.map((inlineData) => ({ inlineData })),
+    { text: prompt },
+  ];
+}
+
+/**
+ * The real type of an image, read from its first bytes.
+ *
+ * Files are saved as `.png` whatever the model sent, and newer models may send
+ * JPEG. A reference sent back labelled with the wrong type is a request the API
+ * can reject, so the label comes from the bytes, not the file name.
+ */
+export function imageMimeType(bytes: Uint8Array): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  const ascii = (from: number, to: number) =>
+    String.fromCharCode(...bytes.subarray(from, to));
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'image/webp';
+  return 'image/png';
+}
+
+/** One part of a model response, as far as picking the image out of it goes. */
+export interface ResponsePart {
+  thought?: boolean;
+  inlineData?: { data?: string };
+}
+
+/**
+ * The finished image in a response, or undefined when there is none.
+ *
+ * Gemini 3 image models think before they draw and can return draft images
+ * marked as thoughts ahead of the real one. Taking the first image found would
+ * save a draft, so thoughts are skipped and the last image wins.
+ */
+export function finalImageData(
+  parts: readonly ResponsePart[] | undefined,
+): string | undefined {
+  const images = (parts ?? []).filter(
+    (part) => !part.thought && part.inlineData?.data,
+  );
+  return images.at(-1)?.inlineData?.data;
 }
 
 /**
@@ -364,4 +421,163 @@ export function parseScenes(
   } catch {
     return undefined;
   }
+}
+
+/** A pot, pan, bowl or board the food is in or on, with the one look it keeps. */
+export interface Vessel {
+  name: string;
+  look: string;
+}
+
+/** Every vessel the recipe uses, and which of them are in view at each step. */
+export interface EquipmentPlan {
+  vessels: Vessel[];
+  /** Per step, indices into `vessels`. */
+  byStep: number[][];
+}
+
+const MAX_VESSELS = 8;
+const MAX_VESSEL_NAME_CHARS = 60;
+const MAX_VESSEL_LOOK_CHARS = 250;
+
+/**
+ * The question that fixes what each pot and pan looks like, once per recipe.
+ *
+ * Each step image is its own request, and "the sauté pot" in four prompts gave
+ * four different pots. Deciding the look once, in words, gives every step the
+ * same description to draw from.
+ */
+export function equipmentPrompt(
+  recipeName: string,
+  steps: readonly string[],
+): string {
+  return (
+    `Below are the numbered steps of the recipe "${recipeName}". List every pot, ` +
+    `pan, bowl, baking dish, cutting board or other vessel the food is in or on. ` +
+    `A vessel the recipe uses again ("the same pot", "the pot", "the bowl") is ONE ` +
+    `entry, not a new one. For each give a short "name" and a "look": one sentence ` +
+    `fixing its appearance for a photographer — material, colour, size, shape, ` +
+    `handles and lid. Make vessels that appear in the same recipe clearly different ` +
+    `from one another. Then, for each step, list the vessels in view by their ` +
+    `position in your list, counting from 0; an empty list if none. ` +
+    `Answer with JSON only, in the form ` +
+    `{"vessels":[{"name":"...","look":"..."}],"steps":[[0],[0,1]]}, ` +
+    `with exactly ${steps.length} entries in "steps".\n\n` +
+    steps.map((step, i) => `${i + 1}. ${step}`).join('\n')
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function boundedText(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  return text.length > 0 && text.length <= max ? text : undefined;
+}
+
+/**
+ * The model's equipment answer, or undefined if it cannot be lined up with the
+ * steps. A vessel without a usable name or look is dropped and the step lists
+ * renumbered around it, so an index never points at the wrong pot.
+ */
+export function parseEquipment(
+  raw: string | undefined,
+  count: number,
+): EquipmentPlan | undefined {
+  const start = raw?.indexOf('{') ?? -1;
+  const end = raw?.lastIndexOf('}') ?? -1;
+  if (!raw || start < 0 || end < start) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start, end + 1));
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const rawVessels: unknown = parsed.vessels;
+  const rawSteps: unknown = parsed.steps;
+  if (!Array.isArray(rawVessels) || !Array.isArray(rawSteps)) return undefined;
+  if (rawSteps.length !== count) return undefined;
+
+  const vessels: Vessel[] = [];
+  const renumber = new Map<number, number>();
+  (rawVessels as unknown[]).slice(0, MAX_VESSELS).forEach((entry, i) => {
+    if (!isRecord(entry)) return;
+    const name = boundedText(entry.name, MAX_VESSEL_NAME_CHARS);
+    const look = boundedText(entry.look, MAX_VESSEL_LOOK_CHARS);
+    if (!name || !look) return;
+    renumber.set(i, vessels.length);
+    vessels.push({ name, look });
+  });
+  if (vessels.length === 0) return undefined;
+
+  const byStep = (rawSteps as unknown[]).map((entry) => {
+    if (!Array.isArray(entry)) return [];
+    const indices = (entry as unknown[])
+      .map((value) =>
+        typeof value === 'number' ? renumber.get(value) : undefined,
+      )
+      .filter((value): value is number => value !== undefined);
+    return [...new Set(indices)];
+  });
+  return { vessels, byStep };
+}
+
+const MAX_VESSEL_REFERENCES = 3;
+
+/**
+ * For one step, which earlier step image to show for each of its vessels.
+ *
+ * Always the FIRST image that showed the vessel, never the latest: every later
+ * step is then compared with the same picture, so a small change in one frame
+ * cannot be copied forward and grow into a different pot by the last step.
+ * Steps whose image failed are skipped. One reference per vessel, at most three.
+ */
+export function vesselReferenceSteps(
+  byStep: readonly (readonly number[])[],
+  index: number,
+  hasImage: (step: number) => boolean,
+): Array<{ vessel: number; step: number }> {
+  const references: Array<{ vessel: number; step: number }> = [];
+  for (const vessel of byStep[index] ?? []) {
+    const step = byStep
+      .slice(0, index)
+      .findIndex((inView, i) => inView.includes(vessel) && hasImage(i));
+    if (step >= 0) references.push({ vessel, step });
+    if (references.length === MAX_VESSEL_REFERENCES) break;
+  }
+  return references;
+}
+
+/**
+ * What the cookware in this step looks like, and which attached images show it.
+ *
+ * Without an equipment plan this falls back to the old general instruction,
+ * which is all a step had before.
+ */
+function cookwareClause(request: StepImageRequest, hasHero: boolean): string {
+  const vessels = request.vessels ?? [];
+  if (vessels.length === 0) {
+    return `Use one pot or pan per cooking stage and keep it the same wherever it appears. `;
+  }
+  const listed = vessels
+    .map((vessel) => `the ${vessel.name} (${vessel.look})`)
+    .join('; ');
+  const offset = hasHero ? 2 : 1;
+  const shown = (request.vesselReferences ?? [])
+    .map(
+      ({ vessel, step }, i) =>
+        `Attached image ${i + offset} shows the ${vessel.name} in step ${step + 1}: ` +
+        `draw that exact same ${vessel.name} — same shape, size, material, colour ` +
+        `and handles — but holding what it holds now, seen fresh; do not copy the ` +
+        `rest of that picture. `,
+    )
+    .join('');
+  return (
+    `The cookware in this step is ${listed}. It looks exactly like this in every ` +
+    `step of the recipe; show no other pot or pan. ` +
+    shown
+  );
 }

@@ -1,6 +1,11 @@
 import {
   classifyGlassState,
+  equipmentPrompt,
+  finalImageData,
   geminiContents,
+  imageMimeType,
+  parseEquipment,
+  vesselReferenceSteps,
   garnishShown,
   glassStatesPrompt,
   parseGlassStates,
@@ -167,12 +172,23 @@ describe('geminiContents', () => {
   });
 
   it('puts the reference image before the text, as inline data', () => {
-    const contents = geminiContents('hello', {
-      mimeType: 'image/png',
-      data: 'QUJD',
-    });
+    const contents = geminiContents('hello', [
+      { mimeType: 'image/png', data: 'QUJD' },
+    ]);
     expect(contents).toEqual([
       { inlineData: { mimeType: 'image/png', data: 'QUJD' } },
+      { text: 'hello' },
+    ]);
+  });
+
+  it('keeps several references in the order the prompt numbers them', () => {
+    const contents = geminiContents('hello', [
+      { mimeType: 'image/png', data: 'SEVSTw==' },
+      { mimeType: 'image/jpeg', data: 'UE9U' },
+    ]);
+    expect(contents).toEqual([
+      { inlineData: { mimeType: 'image/png', data: 'SEVSTw==' } },
+      { inlineData: { mimeType: 'image/jpeg', data: 'UE9U' } },
       { text: 'hello' },
     ]);
   });
@@ -563,5 +579,230 @@ describe('parseScenes', () => {
 
   it.each(['', 'not json', '{"a":1}', undefined])('survives %p', (raw) => {
     expect(parseScenes(raw, 2)).toBeUndefined();
+  });
+});
+
+/** El Carbonara Martino, the recipe whose pot changed in every picture. */
+const CARBONARA = [
+  'Chop the ginger and garlic.',
+  'Cook the fresh fettuccine in a large pot of salted boiling water, then drain.',
+  'Heat oil in a wide, deep sauté pot and fry the diced bacon until crisp.',
+  'Add the ginger and garlic to the bacon in the same pot. Fry for 30 seconds.',
+  'Add the cream cheese to the pot and stir until melted.',
+  'Tip everything from the pot into a large serving bowl.',
+];
+const CARBONARA_PLAN = {
+  vessels: [
+    { name: 'cutting board', look: 'a pale oak cutting board' },
+    { name: 'pasta pot', look: 'a tall stainless steel stockpot' },
+    { name: 'sauté pot', look: 'a wide black enamelled cast-iron sauté pot' },
+    { name: 'serving bowl', look: 'a large white ceramic bowl' },
+  ],
+  byStep: [[0], [1], [2], [2], [2], [2, 3]],
+};
+
+describe('equipmentPrompt', () => {
+  it('numbers every step and asks for exactly one entry per step', () => {
+    const prompt = equipmentPrompt('El Carbonara Martino', CARBONARA);
+    expect(prompt).toContain('4. Add the ginger and garlic');
+    expect(prompt).toMatch(/exactly 6 entries/);
+  });
+
+  it('asks for a reused vessel to be one entry, with a fixed look', () => {
+    const prompt = equipmentPrompt('El Carbonara Martino', CARBONARA);
+    expect(prompt).toMatch(/same pot.*ONE/s);
+    expect(prompt).toMatch(/material, colour, size, shape/);
+  });
+});
+
+describe('parseEquipment', () => {
+  const json = (value: unknown) => JSON.stringify(value);
+
+  it('reads a plain or fenced answer', () => {
+    const raw = json({
+      vessels: CARBONARA_PLAN.vessels,
+      steps: CARBONARA_PLAN.byStep,
+    });
+    expect(parseEquipment(raw, 6)).toEqual(CARBONARA_PLAN);
+    expect(parseEquipment('```json\n' + raw + '\n```', 6)).toEqual(
+      CARBONARA_PLAN,
+    );
+  });
+
+  it('discards an answer of the wrong length rather than misaligning steps', () => {
+    expect(
+      parseEquipment(
+        json({ vessels: [{ name: 'a', look: 'b' }], steps: [[0]] }),
+        2,
+      ),
+    ).toBeUndefined();
+  });
+
+  it('renumbers around a dropped vessel so no step points at the wrong pot', () => {
+    const plan = parseEquipment(
+      json({
+        vessels: [
+          { name: 'pot', look: '' }, // unusable
+          { name: 'pan', look: 'a copper pan' },
+        ],
+        steps: [[0, 1], [1], [7]],
+      }),
+      3,
+    );
+    expect(plan).toEqual({
+      vessels: [{ name: 'pan', look: 'a copper pan' }],
+      byStep: [[0], [0], []],
+    });
+  });
+
+  it('drops an essay of a look', () => {
+    const plan = parseEquipment(
+      json({
+        vessels: [
+          { name: 'pot', look: 'x'.repeat(1000) },
+          { name: 'pan', look: 'a pan' },
+        ],
+        steps: [[0, 1]],
+      }),
+      1,
+    );
+    expect(plan?.vessels).toEqual([{ name: 'pan', look: 'a pan' }]);
+  });
+
+  it.each(['', 'not json', '[1,2]', '{"vessels":[],"steps":[[]]}', undefined])(
+    'survives %p',
+    (raw) => {
+      expect(parseEquipment(raw, 1)).toBeUndefined();
+    },
+  );
+});
+
+describe('vesselReferenceSteps', () => {
+  const all = () => true;
+
+  it('shows the sauté pot from where it was first drawn, in every later step', () => {
+    for (const index of [3, 4]) {
+      expect(vesselReferenceSteps(CARBONARA_PLAN.byStep, index, all)).toEqual([
+        { vessel: 2, step: 2 },
+      ]);
+    }
+  });
+
+  it('does not hand the pasta pot to the sauté steps', () => {
+    const steps = vesselReferenceSteps(CARBONARA_PLAN.byStep, 3, all).map(
+      (r) => r.step,
+    );
+    expect(steps).not.toContain(1);
+  });
+
+  it('has nothing to show the first time a vessel appears', () => {
+    expect(vesselReferenceSteps(CARBONARA_PLAN.byStep, 2, all)).toEqual([]);
+    // the serving bowl is new in the last step; the pot is not
+    expect(vesselReferenceSteps(CARBONARA_PLAN.byStep, 5, all)).toEqual([
+      { vessel: 2, step: 2 },
+    ]);
+  });
+
+  it('skips a step whose image failed and uses the next one that drew the pot', () => {
+    expect(
+      vesselReferenceSteps(CARBONARA_PLAN.byStep, 4, (step) => step !== 2),
+    ).toEqual([{ vessel: 2, step: 3 }]);
+  });
+
+  it('attaches at most three earlier pictures', () => {
+    const byStep = [
+      [0, 1, 2, 3, 4],
+      [0, 1, 2, 3, 4],
+    ];
+    expect(vesselReferenceSteps(byStep, 1, all)).toHaveLength(3);
+  });
+});
+
+describe('a food step names its cookware and the picture that shows it', () => {
+  const food = {
+    name: 'El Carbonara Martino',
+    tags: ['italian', 'pasta'],
+    ingredients: names('Bacon', 'Fettuccine'),
+  };
+  const pot = CARBONARA_PLAN.vessels[2];
+  const at = (index: number, hasReference: boolean, withRef: boolean) =>
+    stepImagePrompt(food, {
+      index,
+      total: CARBONARA.length,
+      text: CARBONARA[index],
+      hasReference,
+      vessels: [pot],
+      vesselReferences: withRef ? [{ vessel: pot, step: 2 }] : [],
+    });
+
+  it('describes the pot with the same words in every step that uses it', () => {
+    for (const index of [2, 3, 4]) {
+      expect(at(index, true, index > 2)).toContain(
+        'the sauté pot (a wide black enamelled cast-iron sauté pot)',
+      );
+    }
+  });
+
+  it('numbers the pot picture after the hero, matching the attachment order', () => {
+    expect(at(3, true, true)).toMatch(
+      /Attached image 2 shows the sauté pot in step 3: draw that exact same sauté pot/,
+    );
+    expect(at(3, false, true)).toMatch(/Attached image 1 shows the sauté pot/);
+  });
+
+  it('tells the model to keep the pot but not to copy the old picture', () => {
+    expect(at(3, true, true)).toMatch(/holding what it holds now/);
+    expect(at(3, true, true)).toMatch(/do not copy the rest of that picture/);
+  });
+
+  it('points at no earlier picture the first time the pot appears', () => {
+    expect(at(2, true, false)).not.toMatch(/Attached image/);
+  });
+
+  it('no longer claims the hero shows the cookware', () => {
+    expect(at(3, true, true)).not.toMatch(/same cookware/);
+  });
+
+  it('falls back to the general rule when there is no equipment plan', () => {
+    const prompt = stepImagePrompt(food, {
+      index: 1,
+      total: 6,
+      text: CARBONARA[1],
+      hasReference: true,
+    });
+    expect(prompt).toMatch(/one pot or pan per cooking stage/);
+  });
+});
+
+describe('finalImageData', () => {
+  it('skips draft images the model marked as thoughts and keeps the last real one', () => {
+    expect(
+      finalImageData([
+        { thought: true, inlineData: { data: 'draft' } },
+        { inlineData: { data: 'final' } },
+      ]),
+    ).toBe('final');
+  });
+
+  it('is undefined when only thoughts or text came back', () => {
+    expect(finalImageData([{ thought: true, inlineData: { data: 'd' } }])).toBe(
+      undefined,
+    );
+    expect(finalImageData([{}])).toBeUndefined();
+    expect(finalImageData(undefined)).toBeUndefined();
+  });
+});
+
+describe('imageMimeType', () => {
+  it('reads the type from the bytes, not the file name', () => {
+    expect(imageMimeType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0]))).toBe(
+      'image/png',
+    );
+    expect(imageMimeType(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe(
+      'image/jpeg',
+    );
+    expect(imageMimeType(Buffer.from('RIFF\0\0\0\0WEBPVP8 '))).toBe(
+      'image/webp',
+    );
   });
 });
